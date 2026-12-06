@@ -18,9 +18,10 @@ export function workerApi({ base, key, fetchFn = fetch }) {
     wanted: () => rows('wanted'),
     seriesIssues: (series, after) => rows('series-issues', { series, after }),
     series: (after) => rows('series', { after }),
-    // An older worker has no such route: its 404 is an empty walk, not a failed run.
+    // An older worker has no such route: its 404 is null (no walk, and the
+    // pass is not counted as full), not a failed run.
     readCatalog: (after) => rows('read-catalog', { after }).catch((error) => {
-      if (/: 404\b/.test(error.message)) return [];
+      if (/: 404\b/.test(error.message)) return null;
       throw error;
     }),
     books: (after) => rows('books', { after }),

@@ -10,7 +10,9 @@ import { coverKey } from './keys.mjs';
 //   5. every book cover in the title index (the seeded catalog);
 //   6. every comic issue cover, as a thumbnail.
 // Walks 3-6 keep their place in [state] and start again 30 days after a
-// full pass. The worker answers a page (up to 500 rows) at a time.
+// full pass. A pass made while the worker lacked the Read catalog route
+// (`readSeen` unset) never counts as full, so walk 4 runs as soon as the
+// route is there. The worker answers a page (up to 500 rows) at a time.
 
 const REST_MS = 30 * 24 * 3600 * 1000;
 
@@ -74,7 +76,7 @@ export async function* work(api, state, now, deletes = new QueueDeletes(api)) {
   }
 
   // 3-6. The walks, resting 30 days after a full pass.
-  if (state.finished && now - state.finished < REST_MS) return;
+  if (state.finished && state.readSeen && now - state.finished < REST_MS) return;
   if (state.finished) Object.assign(state, { finished: 0, series: 0, read: 0, books: 0, issues: [0, 0] });
 
   for (state.series ??= 0; ;) {
@@ -86,8 +88,13 @@ export async function* work(api, state, now, deletes = new QueueDeletes(api)) {
       if (entry) yield entry;
     }
   }
+  let readSeen = true;
   for (state.read ??= 0; ;) {
     const rows = await api.readCatalog(state.read);
+    if (rows === null) {
+      readSeen = false;
+      break;
+    }
     if (rows.length === 0) break;
     for (const row of rows) {
       state.read = row.id;
@@ -113,5 +120,6 @@ export async function* work(api, state, now, deletes = new QueueDeletes(api)) {
       if (entry) yield entry;
     }
   }
+  state.readSeen = readSeen;
   state.finished = now;
 }

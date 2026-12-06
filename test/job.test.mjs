@@ -192,10 +192,10 @@ test('Open Library images are fetched one at a time, a gap apart', async () => {
   for (let i = 1; i < spans.length; i++) assert.ok(spans[i] - spans[i - 1] >= 38, String(spans[i] - spans[i - 1]));
 });
 
-test('a worker without the Read catalog route gives an empty walk', async () => {
+test('a worker without the Read catalog route gives no walk (null)', async () => {
   const fetchFn = async (url) => (String(url).includes('/read-catalog') ? Response.json({ error: 'Not Found' }, { status: 404 }) : Response.json({ rows: [] }));
   const api = workerApi({ base: 'https://api.test', key: 'k', fetchFn });
-  assert.deepEqual(await api.readCatalog(0), []);
+  assert.equal(await api.readCatalog(0), null);
   await assert.rejects(workerApi({ base: 'https://api.test', key: 'k', fetchFn: async () => Response.json({ error: 'Not Found' }, { status: 404 }) }).series(0), /404/);
 });
 
@@ -204,10 +204,30 @@ test('walks rest 30 days after a full pass', async () => {
   api.db.exec(`INSERT INTO comic_series VALUES (1, '${MT}/s1.jpg')`);
   const now = Date.parse('2026-10-28T00:00:00Z');
   const keys = [];
-  for await (const item of work(api, { finished: now - 86_400_000 }, now)) keys.push(item.key);
+  for await (const item of work(api, { finished: now - 86_400_000, readSeen: true }, now)) keys.push(item.key);
   assert.deepEqual(keys, []);
-  for await (const item of work(api, { finished: now - 31 * 86_400_000 }, now)) keys.push(item.key);
+  for await (const item of work(api, { finished: now - 31 * 86_400_000, readSeen: true }, now)) keys.push(item.key);
   assert.deepEqual(keys, ['mt/f/s1.webp']);
+});
+
+test('a pass made without the Read catalog route does not rest', async () => {
+  const api = memoryApi();
+  api.db.exec(`INSERT INTO read_series VALUES (20, 'https://covers.openlibrary.org/b/id/15249420-L.jpg', 'live')`);
+  const now = Date.parse('2026-12-06T00:00:00Z');
+  // The run before the worker had the route: finished an hour ago, no readSeen.
+  const state = { finished: now - 3_600_000, series: 0, read: 0, books: 0, issues: [0, 0] };
+  const keys = [];
+  for await (const item of work(api, state, now)) keys.push(item.key);
+  assert.deepEqual(keys, ['ol/f/b/id/15249420-L.webp']);
+  assert.equal(state.readSeen, true);
+  // A missing route leaves readSeen false, so the next run walks again.
+  const missing = { ...api, readCatalog: async () => null };
+  const again = {};
+  for await (const _ of work(missing, again, now));
+  assert.equal(again.readSeen, false);
+  const third = [];
+  for await (const item of work(api, again, now + 1000)) third.push(item.key);
+  assert.deepEqual(third, ['ol/f/b/id/15249420-L.webp']);
 });
 
 test('the worker client sends the job key and reads rows', async () => {
