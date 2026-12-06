@@ -6,15 +6,20 @@ import { coverKey } from './keys.mjs';
 //      queues the ones the bucket lacks);
 //   2. cover_wanted: comic series someone opened, their cover and issues;
 //   3. every comic series cover;
-//   4. every Read catalog series cover (Open Library);
+//   4. every Read catalog series cover (Open Library), then every album
+//      cover of those series;
 //   5. every book cover in the title index (the seeded catalog);
 //   6. every comic issue cover, as a thumbnail.
 // Walks 3-6 keep their place in [state] and start again 30 days after a
-// full pass. A pass made while the worker lacked the Read catalog route
-// (`readSeen` unset) never counts as full, so walk 4 runs as soon as the
-// route is there. The worker answers a page (up to 500 rows) at a time.
+// full pass. A pass made while the worker lacked the Read catalog routes
+// (`readSeen` or `albumsSeen` unset) never counts as full, so walk 4 runs
+// as soon as the routes are there. The worker answers a page (up to 500
+// rows) at a time.
 
 const REST_MS = 30 * 24 * 3600 * 1000;
+
+/** Every walk's cursor at its start. */
+export const FRESH_WALKS = () => ({ finished: 0, series: 0, read: 0, readAlbums: [0, -1], books: 0, issues: [0, 0] });
 
 /** Handled queue rows, cleared 50 at a time: one worker call each. */
 export class QueueDeletes {
@@ -76,8 +81,8 @@ export async function* work(api, state, now, deletes = new QueueDeletes(api)) {
   }
 
   // 3-6. The walks, resting 30 days after a full pass.
-  if (state.finished && state.readSeen && now - state.finished < REST_MS) return;
-  if (state.finished) Object.assign(state, { finished: 0, series: 0, read: 0, books: 0, issues: [0, 0] });
+  if (state.finished && state.readSeen && state.albumsSeen && now - state.finished < REST_MS) return;
+  if (state.finished) Object.assign(state, FRESH_WALKS());
 
   for (state.series ??= 0; ;) {
     const rows = await api.series(state.series);
@@ -102,6 +107,22 @@ export async function* work(api, state, now, deletes = new QueueDeletes(api)) {
       if (entry) yield entry;
     }
   }
+  // Album covers: the series' first is its cover (walk 4 above); the rest
+  // were only copied when a page opened them.
+  let albumsSeen = true;
+  for (state.readAlbums ??= [0, -1]; ;) {
+    const rows = await api.readAlbums(state.readAlbums);
+    if (rows === null) {
+      albumsSeen = false;
+      break;
+    }
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      state.readAlbums = [row.series_id, row.idx];
+      const entry = item(row.cover_url, 'f');
+      if (entry) yield entry;
+    }
+  }
   for (state.books ??= 0; ;) {
     const rows = await api.books(state.books);
     if (rows.length === 0) break;
@@ -121,5 +142,6 @@ export async function* work(api, state, now, deletes = new QueueDeletes(api)) {
     }
   }
   state.readSeen = readSeen;
+  state.albumsSeen = albumsSeen;
   state.finished = now;
 }

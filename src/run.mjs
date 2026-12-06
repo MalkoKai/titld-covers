@@ -1,7 +1,7 @@
 import { appendFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { MAX_SOURCE_BYTES, compress } from './compress.mjs';
-import { QueueDeletes, work } from './sources.mjs';
+import { FRESH_WALKS, QueueDeletes, work } from './sources.mjs';
 import { workerApi } from './worker_api.mjs';
 
 // One scheduled run: copy the covers Titld's bucket lacks, most wanted first
@@ -10,11 +10,16 @@ import { workerApi } from './worker_api.mjs';
 // time, half a second apart; Open Library images one at a time, a second
 // apart (its covers are served from archive.org, which asks for gentle use). A cover that cannot be fetched or decoded is
 // counted and passed over; only a bucket or worker error stops the run.
+// A queued cover that fails for another reason than a refusal keeps its
+// queue row, so the next run tries it again, up to [MAX_FAILURES] runs
+// ([state.failures] counts them); then its row is dropped.
 
 const STATE_KEY = '_state/cursors.json';
 // A cover the provider refuses (403: the file is gone or private there) is
 // not asked for again for 30 days; [state.dead] maps its key to the day.
 export const DEAD_MS = 30 * 24 * 3600 * 1000;
+/** Runs a queued cover may fail in (other than a 403) before its row is dropped. */
+export const MAX_FAILURES = 5;
 
 /**
  * @returns {Promise<{ uploaded: { f: number, t: number }, bytes: { f: number, t: number }, kept: number, skipped: number, dead: number, failed: number, totalBytes: number, stopped: 'done' | 'time' | 'cap' }>}
@@ -29,7 +34,8 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
   // Refusals older than 30 days are tried again.
   // A manual full pass walks everything again from the start (after a fix
   // that lets earlier failures through); what is already there is skipped.
-  if (fullPass) Object.assign(state, { finished: 0, series: 0, read: 0, books: 0, issues: [0, 0] });
+  if (fullPass) Object.assign(state, FRESH_WALKS());
+  state.failures ??= {};
   state.dead = Object.fromEntries(Object.entries(state.dead ?? {}).filter(([, at]) => now - at < DEAD_MS));
   const deletes = new QueueDeletes(api);
   const report = { uploaded: { f: 0, t: 0 }, bytes: { f: 0, t: 0 }, kept: 0, skipped: 0, dead: 0, failed: 0, totalBytes: total, stopped: 'done' };
@@ -48,6 +54,7 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
     while (!fatal && Object.values(pools).some(busy)) await tick();
   };
 
+  /** Copies [entry]; false when it failed and its queue row should stay for the next run. */
   const copy = async (entry) => {
     const size = entry.key.split('/')[1];
     let body;
@@ -56,17 +63,30 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
       const source = await fetchImage(entry.url);
       ({ body, type, kept: entry.kept } = await compress(source, size));
     } catch (error) {
-      if (error?.status === 403) state.dead[entry.key] = now;
       report.failed++;
       console.error(JSON.stringify({ event: 'cover_failed', key: entry.key, error: String(error?.message ?? error) }));
-      return;
+      if (error?.status === 403) {
+        state.dead[entry.key] = now;
+        delete state.failures[entry.key];
+        return true;
+      }
+      if (!entry.done) return true;
+      const failures = (state.failures[entry.key] ?? 0) + 1;
+      if (failures >= MAX_FAILURES) {
+        delete state.failures[entry.key];
+        return true;
+      }
+      state.failures[entry.key] = failures;
+      return false;
     }
+    delete state.failures[entry.key];
     await r2.put(entry.key, body, type);
     present.add(entry.key);
     total += body.length;
     report.uploaded[size]++;
     report.bytes[size] += body.length;
     if (entry.kept) report.kept++;
+    return true;
   };
 
   const items = work(api, state, now, deletes)[Symbol.asyncIterator]();
@@ -92,7 +112,7 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
       pool.open++;
       pool.last = Date.now();
       const task = copy(entry)
-        .then(() => entry.done?.())
+        .then((finished) => (finished ? entry.done?.() : undefined))
         .catch((error) => { fatal ??= error; })
         .finally(() => { pool.open--; running.delete(task); });
       running.add(task);

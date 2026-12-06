@@ -6,7 +6,7 @@ import { coverKey } from '../src/keys.mjs';
 import { CLASSES, MAX_SOURCE_BYTES, compress } from '../src/compress.mjs';
 import { decodeBmp } from '../src/bmp.mjs';
 import { work } from '../src/sources.mjs';
-import { DEAD_MS, runOnce } from '../src/run.mjs';
+import { DEAD_MS, MAX_FAILURES, runOnce } from '../src/run.mjs';
 import { workerApi } from '../src/worker_api.mjs';
 
 const HC = 'https://assets.hardcover.app';
@@ -22,7 +22,7 @@ function memoryApi() {
     CREATE TABLE title_index (rowid INTEGER PRIMARY KEY, type TEXT NOT NULL, json TEXT NOT NULL);
     CREATE TABLE cover_queue (key TEXT PRIMARY KEY, url TEXT NOT NULL, at INTEGER NOT NULL);
     CREATE TABLE cover_wanted (series_id INTEGER PRIMARY KEY, at INTEGER NOT NULL);
-    CREATE TABLE read_series (id INTEGER PRIMARY KEY, cover_url TEXT, status TEXT NOT NULL DEFAULT 'live');`);
+    CREATE TABLE read_series (id INTEGER PRIMARY KEY, cover_url TEXT, status TEXT NOT NULL DEFAULT 'live', albums TEXT NOT NULL DEFAULT '[]');`);
   const all = (sql, ...params) => db.prepare(sql).all(...params);
   const calls = [];
   return {
@@ -33,6 +33,10 @@ function memoryApi() {
     seriesIssues: async (series, after) => all('SELECT id, image FROM comic_issues WHERE series_id = ? AND id > ? ORDER BY id LIMIT 500', series, after),
     series: async (after) => all('SELECT id, cover_url FROM comic_series WHERE id > ? AND cover_url IS NOT NULL ORDER BY id LIMIT 500', after),
     readCatalog: async (after) => all("SELECT id, cover_url FROM read_series WHERE id > ? AND status = 'live' AND cover_url IS NOT NULL ORDER BY id LIMIT 500", after),
+    readAlbums: async ([series, idx]) => all(`SELECT s.id AS series_id, a.key AS idx, json_extract(a.value, '$.cover') AS cover_url
+      FROM read_series s, json_each(s.albums) a
+      WHERE s.id >= ? AND (s.id > ? OR a.key > ?) AND s.status = 'live' AND json_type(a.value, '$.cover') = 'text'
+      ORDER BY s.id, a.key LIMIT 500`, series, series, idx),
     books: async (after) => all("SELECT rowid AS id, json_extract(json, '$.imageUrl') AS url FROM title_index WHERE rowid > ? AND type = 'book' ORDER BY rowid LIMIT 500", after),
     issues: async ([series, id]) => all('SELECT series_id, id, image FROM comic_issues WHERE (series_id, id) > (?, ?) AND image IS NOT NULL ORDER BY series_id, id LIMIT 500', series, id),
     async done({ queue = [], wanted = [] }) {
@@ -103,23 +107,51 @@ test('a non-image or broken cover is counted and skipped', async () => {
   const report = await runOnce(options(api, r2, images({ [`${HC}/a.jpg`]: Buffer.from('<html>no</html>'), [`${HC}/b.jpg`]: await jpeg(400, 600) })));
   assert.equal(report.failed, 1);
   assert.deepEqual([...r2.objects.keys()].filter((k) => !k.startsWith('_state/')), ['hc/f/b.webp']);
-  assert.equal(api.db.prepare('SELECT COUNT(*) AS n FROM cover_queue').get().n, 0);
+  // The failed one keeps its queue row for the next run.
+  assert.deepEqual(api.db.prepare('SELECT key FROM cover_queue').all().map((r) => r.key), ['hc/f/a.webp']);
 });
 
-test('sources come in order: queue, opened series, series, Read catalog, books, issues', async () => {
+test('a queued cover that fails is tried again next run, then dropped after 5 failed runs', async () => {
+  const api = memoryApi();
+  api.db.exec(`INSERT INTO cover_queue VALUES ('hc/f/flaky.webp', '${HC}/flaky.jpg', 1)`);
+  const r2 = memoryR2();
+  let fetches = 0;
+  const failing = async () => { fetches++; throw new Error('HTTP 502'); };
+  const rows = () => api.db.prepare('SELECT COUNT(*) AS n FROM cover_queue').get().n;
+  const state = async () => JSON.parse(Buffer.from(await r2.get('_state/cursors.json')).toString('utf8'));
+  for (let run = 1; run < MAX_FAILURES; run++) {
+    await runOnce(options(api, r2, failing));
+    assert.equal(rows(), 1, `run ${run}`);
+    assert.equal((await state()).failures['hc/f/flaky.webp'], run);
+  }
+  await runOnce(options(api, r2, failing));
+  assert.equal(fetches, MAX_FAILURES);
+  assert.equal(rows(), 0);
+  assert.deepEqual((await state()).failures, {});
+  // A success clears the count.
+  api.db.exec(`INSERT INTO cover_queue VALUES ('hc/f/flaky.webp', '${HC}/flaky.jpg', 2)`);
+  await runOnce(options(api, r2, failing));
+  await runOnce(options(api, r2, async () => jpeg(400, 600)));
+  assert.equal(rows(), 0);
+  assert.deepEqual((await state()).failures, {});
+  assert.ok(r2.objects.has('hc/f/flaky.webp'));
+});
+
+test('sources come in order: queue, opened series, series, Read catalog, its albums, books, issues', async () => {
   const api = memoryApi();
   api.db.exec(`INSERT INTO cover_queue VALUES ('hc/f/q.webp', '${HC}/q.jpg', 1);
     INSERT INTO cover_wanted VALUES (2, 1);
     INSERT INTO comic_series VALUES (1, '${MT}/s1.jpg'), (2, '${MT}/s2.jpg');
     INSERT INTO comic_issues VALUES (1, 11, '${MT}/i11.jpg'), (2, 21, '${MT}/i21.jpg');
     INSERT INTO title_index VALUES (1, 'book', '{"imageUrl":"${HC}/b1.jpg"}'), (2, 'movie', '{"imageUrl":"https://x/m.jpg"}');
-    INSERT INTO read_series VALUES (1, '${OL}/b/id/1-L.jpg', 'live'), (2, NULL, 'live'), (3, '${OL}/b/id/3-L.jpg', 'hidden');`);
+    INSERT INTO read_series (id, cover_url, status, albums) VALUES (1, '${OL}/b/id/1-L.jpg', 'live', '[{"id":"1","cover":"${OL}/b/id/1-L.jpg"},{"id":"2"},{"id":"3","cover":"${OL}/b/id/13-L.jpg"}]'),
+      (2, NULL, 'live', '[]'), (3, '${OL}/b/id/3-L.jpg', 'hidden', '[{"id":"1","cover":"${OL}/b/id/3-L.jpg"}]');`);
   const keys = [];
   for await (const item of work(api, {}, Date.parse('2026-10-28T00:00:00Z'))) {
     keys.push(item.key);
     await item.done?.();
   }
-  assert.deepEqual(keys, ['hc/f/q.webp', 'mt/f/s2.webp', 'mt/t/i21.webp', 'mt/f/s1.webp', 'mt/f/s2.webp', 'ol/f/b/id/1-L.webp', 'hc/f/b1.webp', 'mt/t/i11.webp', 'mt/t/i21.webp']);
+  assert.deepEqual(keys, ['hc/f/q.webp', 'mt/f/s2.webp', 'mt/t/i21.webp', 'mt/f/s1.webp', 'mt/f/s2.webp', 'ol/f/b/id/1-L.webp', 'ol/f/b/id/1-L.webp', 'ol/f/b/id/13-L.webp', 'hc/f/b1.webp', 'mt/t/i11.webp', 'mt/t/i21.webp']);
   assert.equal(api.db.prepare('SELECT COUNT(*) AS n FROM cover_wanted').get().n, 0);
 });
 
@@ -174,7 +206,7 @@ test('Metron images are fetched one at a time, a gap apart', async () => {
 
 test('Open Library images are fetched one at a time, a gap apart', async () => {
   const api = memoryApi();
-  api.db.exec(`INSERT INTO read_series VALUES (1, '${OL}/b/id/1-L.jpg', 'live'), (2, '${OL}/b/id/2-L.jpg', 'live'), (3, '${OL}/b/id/3-L.jpg', 'live')`);
+  api.db.exec(`INSERT INTO read_series (id, cover_url, status) VALUES (1, '${OL}/b/id/1-L.jpg', 'live'), (2, '${OL}/b/id/2-L.jpg', 'live'), (3, '${OL}/b/id/3-L.jpg', 'live')`);
   const body = await jpeg(200, 300);
   const spans = [];
   let open = 0;
@@ -205,15 +237,15 @@ test('walks rest 30 days after a full pass', async () => {
   api.db.exec(`INSERT INTO comic_series VALUES (1, '${MT}/s1.jpg')`);
   const now = Date.parse('2026-10-28T00:00:00Z');
   const keys = [];
-  for await (const item of work(api, { finished: now - 86_400_000, readSeen: true }, now)) keys.push(item.key);
+  for await (const item of work(api, { finished: now - 86_400_000, readSeen: true, albumsSeen: true }, now)) keys.push(item.key);
   assert.deepEqual(keys, []);
-  for await (const item of work(api, { finished: now - 31 * 86_400_000, readSeen: true }, now)) keys.push(item.key);
+  for await (const item of work(api, { finished: now - 31 * 86_400_000, readSeen: true, albumsSeen: true }, now)) keys.push(item.key);
   assert.deepEqual(keys, ['mt/f/s1.webp']);
 });
 
 test('a pass made without the Read catalog route does not rest', async () => {
   const api = memoryApi();
-  api.db.exec(`INSERT INTO read_series VALUES (20, 'https://covers.openlibrary.org/b/id/15249420-L.jpg', 'live')`);
+  api.db.exec(`INSERT INTO read_series (id, cover_url, status) VALUES (20, 'https://covers.openlibrary.org/b/id/15249420-L.jpg', 'live')`);
   const now = Date.parse('2026-12-06T00:00:00Z');
   // The run before the worker had the route: finished an hour ago, no readSeen.
   const state = { finished: now - 3_600_000, series: 0, read: 0, books: 0, issues: [0, 0] };
@@ -326,7 +358,7 @@ test('a full pass walks every source again from the start', async () => {
   const api = memoryApi();
   api.db.exec(`INSERT INTO comic_series VALUES (1, '${MT}/s1.jpg')`);
   const now = Date.parse('2026-12-06T00:00:00Z');
-  const resting = { finished: now - 3_600_000, readSeen: true, series: 1, read: 0, books: 0, issues: [0, 0], dead: {} };
+  const resting = { finished: now - 3_600_000, readSeen: true, albumsSeen: true, series: 1, read: 0, readAlbums: [0, -1], books: 0, issues: [0, 0], dead: {} };
   const r2 = memoryR2();
   await r2.put('_state/cursors.json', Buffer.from(JSON.stringify(resting)));
   const fetched = [];
@@ -335,4 +367,38 @@ test('a full pass walks every source again from the start', async () => {
   assert.deepEqual(fetched, []);
   await runOnce(options(api, r2, fetchImage, { now, fullPass: true }));
   assert.deepEqual(fetched, [`${MT}/s1.jpg`]);
+});
+
+test('Read catalog album covers are walked by series and place, resuming where a run stopped', async () => {
+  const api = memoryApi();
+  api.db.exec(`INSERT INTO read_series (id, cover_url, status, albums) VALUES
+    (6, '${OL}/b/id/61-L.jpg', 'live', '[{"id":"1","cover":"${OL}/b/id/61-L.jpg"},{"id":"2","cover":"${OL}/b/id/62-L.jpg"},{"id":"3","cover":"${OL}/b/id/63-L.jpg"}]'),
+    (8, NULL, 'live', '[{"id":"HS1","cover":"${OL}/b/id/81-L.jpg"}]');`);
+  const now = Date.parse('2026-12-06T00:00:00Z');
+  // A run that stopped after album 2 of series 6 (its place is 1).
+  const state = { read: 8, readAlbums: [6, 1], series: 0, books: 0, issues: [0, 0] };
+  const keys = [];
+  for await (const item of work(api, state, now)) keys.push(item.key);
+  assert.deepEqual(keys, ['ol/f/b/id/63-L.webp', 'ol/f/b/id/81-L.webp']);
+  assert.deepEqual(state.readAlbums, [8, 0]);
+  assert.equal(state.albumsSeen, true);
+});
+
+test('a worker without the album route gives no album walk, and the pass does not rest', async () => {
+  const fetchFn = async (url) => (String(url).includes('/read-albums') ? Response.json({ error: 'Not Found' }, { status: 404 }) : Response.json({ rows: [] }));
+  const client = workerApi({ base: 'https://api.test', key: 'k', fetchFn });
+  assert.equal(await client.readAlbums([6, 1]), null);
+  const asked = [];
+  await workerApi({ base: 'https://api.test', key: 'k', fetchFn: async (url) => { asked.push(String(url)); return Response.json({ rows: [] }); } }).readAlbums([6, 1]);
+  assert.match(asked[0], /\/internal\/covers\/read-albums\?after=6%3A1$/);
+  const api = { ...memoryApi(), readAlbums: async () => null };
+  const now = Date.parse('2026-12-06T00:00:00Z');
+  const state = {};
+  for await (const _ of work(api, state, now));
+  assert.equal(state.albumsSeen, false);
+  // Not resting: the next run walks again.
+  api.db.exec(`INSERT INTO comic_series VALUES (1, '${MT}/s1.jpg')`);
+  const keys = [];
+  for await (const item of work(api, state, now + 1000)) keys.push(item.key);
+  assert.deepEqual(keys, ['mt/f/s1.webp']);
 });

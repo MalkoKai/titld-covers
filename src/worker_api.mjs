@@ -24,6 +24,12 @@ export function workerApi({ base, key, fetchFn = fetch }) {
       if (/: 404\b/.test(error.message)) return null;
       throw error;
     }),
+    // Read catalog album covers, after "<series_id>:<idx>"; null on an older
+    // worker without the route, as readCatalog.
+    readAlbums: ([series, idx]) => rows('read-albums', { after: `${series}:${idx}` }).catch((error) => {
+      if (/: 404\b/.test(error.message)) return null;
+      throw error;
+    }),
     books: (after) => rows('books', { after }),
     issues: ([series, id]) => rows('issues', { after: `${series}:${id}` }),
     done: ({ queue = [], wanted = [] }) =>

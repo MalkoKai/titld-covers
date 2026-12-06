@@ -7,15 +7,15 @@ The Titld worker points every Hardcover, Metron or Open Library image at a key i
 1. **Queued covers:** Hardcover and Open Library covers people were just shown.
 2. **Opened series:** comic series someone opened, their cover and every issue.
 3. **Series covers:** every comic series cover.
-4. **Read catalog covers:** every live Read catalog series cover (Open Library).
+4. **Read catalog covers:** every live Read catalog series cover, then every album cover of those series (Open Library).
 5. **Book covers:** every book cover in the title index.
 6. **Issue covers:** every comic issue cover, as a thumbnail.
 
-Walks 3–6 keep their place in `_state/cursors.json` in the bucket and start again 30 days after a full pass.
+Walks 3–6 keep their place in `_state/cursors.json` in the bucket and start again 30 days after a full pass. A queued cover that fails (other than a 403 refusal) keeps its queue row and is tried again on the next run, up to 5 runs; then its row is dropped.
 
 ## Pace
 
-Hardcover images are fetched 6 at a time. Metron images are fetched one at a time, half a second apart. Open Library images are fetched one at a time, a second apart. Covers fetched by cover ID are not rate-limited by Open Library, but they come from archive.org, which asks for gentle use. A worker without the Read catalog route answers 404, which counts as an empty walk.
+Hardcover images are fetched 6 at a time. Metron images are fetched one at a time, half a second apart. Open Library images are fetched one at a time, a second apart. Covers fetched by cover ID are not rate-limited by Open Library, but they come from archive.org, which asks for gentle use. A worker without the Read catalog routes answers 404, which counts as an empty walk.
 
 ## Compression
 
