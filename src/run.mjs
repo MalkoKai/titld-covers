@@ -7,7 +7,8 @@ import { workerApi } from './worker_api.mjs';
 // One scheduled run: copy the covers Titld's bucket lacks, most wanted first
 // (src/sources.mjs), compressed (src/compress.mjs), until the time budget
 // or the byte cap. Hardcover images 6 at a time; Metron images one at a
-// time, half a second apart. A cover that cannot be fetched or decoded is
+// time, half a second apart; Open Library images one at a time, a second
+// apart (its covers are served from archive.org, which asks for gentle use). A cover that cannot be fetched or decoded is
 // counted and passed over; only a bucket or worker error stops the run.
 
 const STATE_KEY = '_state/cursors.json';
@@ -15,7 +16,7 @@ const STATE_KEY = '_state/cursors.json';
 /**
  * @returns {Promise<{ uploaded: { f: number, t: number }, bytes: { f: number, t: number }, kept: number, skipped: number, failed: number, totalBytes: number, stopped: 'done' | 'time' | 'cap' }>}
  */
-export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs, capBytes, metronGapMs = 500, hardcoverAtOnce = 6 }) {
+export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs, capBytes, metronGapMs = 500, openLibraryGapMs = 1000, hardcoverAtOnce = 6 }) {
   const started = Date.now();
   const listed = await r2.list();
   const present = new Set(listed.map((object) => object.key));
@@ -25,13 +26,18 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
   const deletes = new QueueDeletes(api);
   const report = { uploaded: { f: 0, t: 0 }, bytes: { f: 0, t: 0 }, kept: 0, skipped: 0, failed: 0, totalBytes: total, stopped: 'done' };
 
-  const pools = { hardcover: { open: 0, max: hardcoverAtOnce }, metron: { open: 0, max: 1, last: -Infinity } };
+  const pools = {
+    hardcover: { open: 0, max: hardcoverAtOnce, gap: 0, last: -Infinity },
+    metron: { open: 0, max: 1, gap: metronGapMs, last: -Infinity },
+    openlibrary: { open: 0, max: 1, gap: openLibraryGapMs, last: -Infinity },
+  };
   const running = new Set();
   let fatal = null;
   const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
-  // Room for any next item: a Hardcover slot, and Metron idle past its gap.
+  // Room for any next item: a free slot in every pool, each past its gap.
+  const busy = (pool) => pool.open >= pool.max || Date.now() - pool.last < pool.gap;
   const room = async () => {
-    while (!fatal && (pools.hardcover.open >= pools.hardcover.max || pools.metron.open > 0 || Date.now() - pools.metron.last < metronGapMs)) await tick();
+    while (!fatal && Object.values(pools).some(busy)) await tick();
   };
 
   const copy = async (entry) => {
@@ -70,7 +76,7 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
       }
       const pool = pools[entry.host];
       pool.open++;
-      if (entry.host === 'metron') pool.last = Date.now();
+      pool.last = Date.now();
       const task = copy(entry)
         .then(() => entry.done?.())
         .catch((error) => { fatal ??= error; })

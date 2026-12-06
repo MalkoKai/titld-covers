@@ -6,9 +6,10 @@ import { coverKey } from './keys.mjs';
 //      queues the ones the bucket lacks);
 //   2. cover_wanted: comic series someone opened, their cover and issues;
 //   3. every comic series cover;
-//   4. every book cover in the title index (the seeded catalog);
-//   5. every comic issue cover, as a thumbnail.
-// Walks 3-5 keep their place in [state] and start again 30 days after a
+//   4. every Read catalog series cover (Open Library);
+//   5. every book cover in the title index (the seeded catalog);
+//   6. every comic issue cover, as a thumbnail.
+// Walks 3-6 keep their place in [state] and start again 30 days after a
 // full pass. The worker answers a page (up to 500 rows) at a time.
 
 const REST_MS = 30 * 24 * 3600 * 1000;
@@ -31,7 +32,8 @@ export class QueueDeletes {
   }
 }
 
-const host = (url) => (url.startsWith('https://static.metron.cloud/') ? 'metron' : 'hardcover');
+const host = (url) =>
+  url.startsWith('https://static.metron.cloud/') ? 'metron' : url.startsWith('https://covers.openlibrary.org/') ? 'openlibrary' : 'hardcover';
 
 function item(url, size, done) {
   const key = typeof url === 'string' ? coverKey(url, size) : null;
@@ -71,15 +73,24 @@ export async function* work(api, state, now, deletes = new QueueDeletes(api)) {
     for (const [i, entry] of found.entries()) yield i === found.length - 1 ? { ...entry, done: forget } : entry;
   }
 
-  // 3-5. The walks, resting 30 days after a full pass.
+  // 3-6. The walks, resting 30 days after a full pass.
   if (state.finished && now - state.finished < REST_MS) return;
-  if (state.finished) Object.assign(state, { finished: 0, series: 0, books: 0, issues: [0, 0] });
+  if (state.finished) Object.assign(state, { finished: 0, series: 0, read: 0, books: 0, issues: [0, 0] });
 
   for (state.series ??= 0; ;) {
     const rows = await api.series(state.series);
     if (rows.length === 0) break;
     for (const row of rows) {
       state.series = row.id;
+      const entry = item(row.cover_url, 'f');
+      if (entry) yield entry;
+    }
+  }
+  for (state.read ??= 0; ;) {
+    const rows = await api.readCatalog(state.read);
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      state.read = row.id;
       const entry = item(row.cover_url, 'f');
       if (entry) yield entry;
     }

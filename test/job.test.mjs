@@ -10,6 +10,7 @@ import { workerApi } from '../src/worker_api.mjs';
 
 const HC = 'https://assets.hardcover.app';
 const MT = 'https://static.metron.cloud';
+const OL = 'https://covers.openlibrary.org';
 
 // The worker's private covers routes (backend/worker/src/covers_job.ts),
 // answered from SQLite with the same queries.
@@ -19,7 +20,8 @@ function memoryApi() {
     CREATE TABLE comic_issues (series_id INTEGER NOT NULL, id INTEGER NOT NULL, image TEXT, PRIMARY KEY (series_id, id));
     CREATE TABLE title_index (rowid INTEGER PRIMARY KEY, type TEXT NOT NULL, json TEXT NOT NULL);
     CREATE TABLE cover_queue (key TEXT PRIMARY KEY, url TEXT NOT NULL, at INTEGER NOT NULL);
-    CREATE TABLE cover_wanted (series_id INTEGER PRIMARY KEY, at INTEGER NOT NULL);`);
+    CREATE TABLE cover_wanted (series_id INTEGER PRIMARY KEY, at INTEGER NOT NULL);
+    CREATE TABLE read_series (id INTEGER PRIMARY KEY, cover_url TEXT, status TEXT NOT NULL DEFAULT 'live');`);
   const all = (sql, ...params) => db.prepare(sql).all(...params);
   const calls = [];
   return {
@@ -29,6 +31,7 @@ function memoryApi() {
     wanted: async () => all('SELECT w.series_id, s.cover_url FROM cover_wanted w LEFT JOIN comic_series s ON s.id = w.series_id ORDER BY w.at DESC LIMIT 20'),
     seriesIssues: async (series, after) => all('SELECT id, image FROM comic_issues WHERE series_id = ? AND id > ? ORDER BY id LIMIT 500', series, after),
     series: async (after) => all('SELECT id, cover_url FROM comic_series WHERE id > ? AND cover_url IS NOT NULL ORDER BY id LIMIT 500', after),
+    readCatalog: async (after) => all("SELECT id, cover_url FROM read_series WHERE id > ? AND status = 'live' AND cover_url IS NOT NULL ORDER BY id LIMIT 500", after),
     books: async (after) => all("SELECT rowid AS id, json_extract(json, '$.imageUrl') AS url FROM title_index WHERE rowid > ? AND type = 'book' ORDER BY rowid LIMIT 500", after),
     issues: async ([series, id]) => all('SELECT series_id, id, image FROM comic_issues WHERE (series_id, id) > (?, ?) AND image IS NOT NULL ORDER BY series_id, id LIMIT 500', series, id),
     async done({ queue = [], wanted = [] }) {
@@ -65,6 +68,7 @@ test('job keys match the worker keys', () => {
   assert.equal(coverKey(`${HC}/editions/31544885/72ed6606-0392.jpg`, 'f'), 'hc/f/editions/31544885/72ed6606-0392.webp');
   assert.equal(coverKey(`${HC}/external_data/60657104/60d4dd14?w=300`, 't'), 'hc/t/external_data/60657104/60d4dd14.webp');
   assert.equal(coverKey(`${MT}/media/issue/2018/11/11/6497376-01.jpg`, 'f'), 'mt/f/media/issue/2018/11/11/6497376-01.webp');
+  assert.equal(coverKey(`${OL}/b/id/6636466-L.jpg`, 'f'), 'ol/f/b/id/6636466-L.webp');
   assert.equal(coverKey('https://images.igdb.com/igdb/image/upload/t_cover_big/x.jpg', 'f'), null);
 });
 
@@ -101,19 +105,20 @@ test('a non-image or broken cover is counted and skipped', async () => {
   assert.equal(api.db.prepare('SELECT COUNT(*) AS n FROM cover_queue').get().n, 0);
 });
 
-test('sources come in order: queue, opened series, series, books, issues', async () => {
+test('sources come in order: queue, opened series, series, Read catalog, books, issues', async () => {
   const api = memoryApi();
   api.db.exec(`INSERT INTO cover_queue VALUES ('hc/f/q.webp', '${HC}/q.jpg', 1);
     INSERT INTO cover_wanted VALUES (2, 1);
     INSERT INTO comic_series VALUES (1, '${MT}/s1.jpg'), (2, '${MT}/s2.jpg');
     INSERT INTO comic_issues VALUES (1, 11, '${MT}/i11.jpg'), (2, 21, '${MT}/i21.jpg');
-    INSERT INTO title_index VALUES (1, 'book', '{"imageUrl":"${HC}/b1.jpg"}'), (2, 'movie', '{"imageUrl":"https://x/m.jpg"}');`);
+    INSERT INTO title_index VALUES (1, 'book', '{"imageUrl":"${HC}/b1.jpg"}'), (2, 'movie', '{"imageUrl":"https://x/m.jpg"}');
+    INSERT INTO read_series VALUES (1, '${OL}/b/id/1-L.jpg', 'live'), (2, NULL, 'live'), (3, '${OL}/b/id/3-L.jpg', 'hidden');`);
   const keys = [];
   for await (const item of work(api, {}, Date.parse('2026-10-28T00:00:00Z'))) {
     keys.push(item.key);
     await item.done?.();
   }
-  assert.deepEqual(keys, ['hc/f/q.webp', 'mt/f/s2.webp', 'mt/t/i21.webp', 'mt/f/s1.webp', 'mt/f/s2.webp', 'hc/f/b1.webp', 'mt/t/i11.webp', 'mt/t/i21.webp']);
+  assert.deepEqual(keys, ['hc/f/q.webp', 'mt/f/s2.webp', 'mt/t/i21.webp', 'mt/f/s1.webp', 'mt/f/s2.webp', 'ol/f/b/id/1-L.webp', 'hc/f/b1.webp', 'mt/t/i11.webp', 'mt/t/i21.webp']);
   assert.equal(api.db.prepare('SELECT COUNT(*) AS n FROM cover_wanted').get().n, 0);
 });
 
@@ -164,6 +169,34 @@ test('Metron images are fetched one at a time, a gap apart', async () => {
   assert.equal(overlap, false);
   assert.equal(spans.length, 3);
   for (let i = 1; i < spans.length; i++) assert.ok(spans[i] - spans[i - 1] >= 38, String(spans[i] - spans[i - 1]));
+});
+
+test('Open Library images are fetched one at a time, a gap apart', async () => {
+  const api = memoryApi();
+  api.db.exec(`INSERT INTO read_series VALUES (1, '${OL}/b/id/1-L.jpg', 'live'), (2, '${OL}/b/id/2-L.jpg', 'live'), (3, '${OL}/b/id/3-L.jpg', 'live')`);
+  const body = await jpeg(200, 300);
+  const spans = [];
+  let open = 0;
+  let overlap = false;
+  const fetchImage = async () => {
+    const start = Date.now();
+    if (++open > 1) overlap = true;
+    await new Promise((r) => setTimeout(r, 5));
+    open--;
+    spans.push(start);
+    return body;
+  };
+  const report = await runOnce(options(api, memoryR2(), fetchImage, { openLibraryGapMs: 40 }));
+  assert.equal(report.uploaded.f, 3);
+  assert.equal(overlap, false);
+  for (let i = 1; i < spans.length; i++) assert.ok(spans[i] - spans[i - 1] >= 38, String(spans[i] - spans[i - 1]));
+});
+
+test('a worker without the Read catalog route gives an empty walk', async () => {
+  const fetchFn = async (url) => (String(url).includes('/read-catalog') ? Response.json({ error: 'Not Found' }, { status: 404 }) : Response.json({ rows: [] }));
+  const api = workerApi({ base: 'https://api.test', key: 'k', fetchFn });
+  assert.deepEqual(await api.readCatalog(0), []);
+  await assert.rejects(workerApi({ base: 'https://api.test', key: 'k', fetchFn: async () => Response.json({ error: 'Not Found' }, { status: 404 }) }).series(0), /404/);
 });
 
 test('walks rest 30 days after a full pass', async () => {

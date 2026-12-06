@@ -1,16 +1,21 @@
 # Titld covers
 
-Copies the book and comic covers Titld shows into its own Cloudflare R2 bucket, compressed, on a schedule. The app never loads covers from Hardcover or Metron. Hardcover asks professional projects not to hot-link its images, and Metron's servers may only be called by a scheduled job.
+Copies the book and comic covers Titld shows into its own Cloudflare R2 bucket, compressed, on a schedule. The app never loads covers from Hardcover, Metron or Open Library. Hardcover asks professional projects not to hot-link its images, Metron's servers may only be called by a scheduled job, and Open Library's covers are large JPEGs served from archive.org.
 
-The Titld worker points every Hardcover or Metron image at a key in the bucket (`cover:hc/f/…`, `cover:mt/t/…`). It also queues any Hardcover cover the bucket lacks. This job reads its work from the worker's private covers routes and fills the bucket:
+The Titld worker points every Hardcover, Metron or Open Library image at a key in the bucket (`cover:hc/f/…`, `cover:mt/t/…`, `cover:ol/f/…`). It also queues any Hardcover or Open Library cover the bucket lacks. This job reads its work from the worker's private covers routes and fills the bucket:
 
-1. **Queued covers:** Hardcover covers people were just shown.
+1. **Queued covers:** Hardcover and Open Library covers people were just shown.
 2. **Opened series:** comic series someone opened, their cover and every issue.
 3. **Series covers:** every comic series cover.
-4. **Book covers:** every book cover in the title index.
-5. **Issue covers:** every comic issue cover, as a thumbnail.
+4. **Read catalog covers:** every live Read catalog series cover (Open Library).
+5. **Book covers:** every book cover in the title index.
+6. **Issue covers:** every comic issue cover, as a thumbnail.
 
-Walks 3–5 keep their place in `_state/cursors.json` in the bucket and start again 30 days after a full pass.
+Walks 3–6 keep their place in `_state/cursors.json` in the bucket and start again 30 days after a full pass.
+
+## Pace
+
+Hardcover images are fetched 6 at a time. Metron images are fetched one at a time, half a second apart. Open Library images are fetched one at a time, a second apart. Covers fetched by cover ID are not rate-limited by Open Library, but they come from archive.org, which asks for gentle use. A worker without the Read catalog route answers 404, which counts as an empty walk.
 
 ## Compression
 
