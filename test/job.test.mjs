@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import sharp from 'sharp';
 import { coverKey } from '../src/keys.mjs';
-import { CLASSES, compress } from '../src/compress.mjs';
+import { CLASSES, MAX_SOURCE_BYTES, compress } from '../src/compress.mjs';
+import { decodeBmp } from '../src/bmp.mjs';
 import { work } from '../src/sources.mjs';
-import { runOnce } from '../src/run.mjs';
+import { DEAD_MS, runOnce } from '../src/run.mjs';
 import { workerApi } from '../src/worker_api.mjs';
 
 const HC = 'https://assets.hardcover.app';
@@ -249,4 +250,74 @@ test('the worker client sends the job key and reads rows', async () => {
 test('a refused worker call stops the run', async () => {
   const api = workerApi({ base: 'https://api.test', key: 'wrong', fetchFn: async () => Response.json({ error: 'Unauthorized' }, { status: 401 }) });
   await assert.rejects(api.series(0), /401/);
+});
+
+/** A bottom-up uncompressed BMP of [w]x[h] pixels, [bpp] 24 or 32, filled by [px](x, y) => [r, g, b]. */
+function bmp(w, h, bpp, px) {
+  const row = Math.ceil((bpp * w) / 32) * 4;
+  const buf = Buffer.alloc(54 + row * h);
+  buf.write('BM', 0, 'latin1');
+  buf.writeUInt32LE(buf.length, 2);
+  buf.writeUInt32LE(54, 10);
+  buf.writeUInt32LE(40, 14);
+  buf.writeInt32LE(w, 18);
+  buf.writeInt32LE(h, 22);
+  buf.writeUInt16LE(1, 26);
+  buf.writeUInt16LE(bpp, 28);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const [r, g, b] = px(x, y);
+      const at = 54 + (h - 1 - y) * row + x * (bpp / 8);
+      buf[at] = b; buf[at + 1] = g; buf[at + 2] = r;
+    }
+  }
+  return buf;
+}
+
+test('a BMP cover is decoded the right way up and compressed', async () => {
+  // Top half red, bottom half blue.
+  const source = bmp(800, 1200, 32, (x, y) => (y < 600 ? [255, 0, 0] : [0, 0, 255]));
+  const { data, width, height } = decodeBmp(source);
+  assert.deepEqual([width, height], [800, 1200]);
+  assert.deepEqual([...data.subarray(0, 4)], [255, 0, 0, 255]);
+  assert.deepEqual([...data.subarray(data.length - 4)], [0, 0, 255, 255]);
+  const { body, type } = await compress(source, 'f');
+  assert.equal(type, 'image/webp');
+  const meta = await sharp(body).metadata();
+  assert.equal(meta.width, 720);
+  const { data: top } = await sharp(body).extract({ left: 10, top: 10, width: 1, height: 1 }).raw().toBuffer({ resolveWithObject: true });
+  assert.ok(top[0] > 200 && top[2] < 60, String([...top]));
+  const small = await compress(bmp(30, 30, 24, () => [10, 200, 10]), 't');
+  assert.equal(small.type, 'image/webp');
+  assert.throws(() => decodeBmp(Buffer.concat([source.subarray(0, 30), Buffer.from([1, 0, 0, 0]), source.subarray(34)])), /unsupported BMP/);
+});
+
+test('sources up to 30 MB are accepted', async () => {
+  assert.equal(MAX_SOURCE_BYTES, 30 * 1024 * 1024);
+  await assert.rejects(compress(Buffer.alloc(MAX_SOURCE_BYTES + 1), 'f'), /over 30 MB/);
+});
+
+test('a cover the provider refuses (403) is skipped for 30 days', async () => {
+  const api = memoryApi();
+  api.db.exec(`INSERT INTO cover_queue VALUES ('mt/t/gone.webp', '${MT}/gone.jpg', 1)`);
+  const r2 = memoryR2();
+  const refused = Object.assign(new Error('HTTP 403'), { status: 403 });
+  let fetches = 0;
+  const fetchImage = async () => { fetches++; throw refused; };
+  const day = Date.parse('2026-12-06T00:00:00Z');
+  const first = await runOnce(options(api, r2, fetchImage, { now: day }));
+  assert.equal(first.failed, 1);
+  // Queued again (someone was shown it): not fetched within 30 days.
+  api.db.exec(`INSERT INTO cover_queue VALUES ('mt/t/gone.webp', '${MT}/gone.jpg', 2)`);
+  const second = await runOnce(options(api, r2, fetchImage, { now: day + DEAD_MS - 1000 }));
+  assert.equal(second.dead, 1);
+  assert.equal(fetches, 1);
+  assert.equal(api.db.prepare('SELECT COUNT(*) AS n FROM cover_queue').get().n, 0);
+  // After 30 days it is tried again; other failures are never remembered.
+  api.db.exec(`INSERT INTO cover_queue VALUES ('mt/t/gone.webp', '${MT}/gone.jpg', 3), ('hc/f/x.webp', '${HC}/x.jpg', 3)`);
+  const third = await runOnce(options(api, r2, async (url) => { fetches++; throw url.includes('x.jpg') ? new Error('HTTP 500') : refused; }, { now: day + DEAD_MS + 1000 }));
+  assert.equal(third.failed, 2);
+  assert.equal(fetches, 3);
+  const state = JSON.parse(Buffer.from(await r2.get('_state/cursors.json')).toString('utf8'));
+  assert.deepEqual(Object.keys(state.dead), ['mt/t/gone.webp']);
 });

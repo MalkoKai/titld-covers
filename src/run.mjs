@@ -1,6 +1,6 @@
 import { appendFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { compress } from './compress.mjs';
+import { MAX_SOURCE_BYTES, compress } from './compress.mjs';
 import { QueueDeletes, work } from './sources.mjs';
 import { workerApi } from './worker_api.mjs';
 
@@ -12,9 +12,12 @@ import { workerApi } from './worker_api.mjs';
 // counted and passed over; only a bucket or worker error stops the run.
 
 const STATE_KEY = '_state/cursors.json';
+// A cover the provider refuses (403: the file is gone or private there) is
+// not asked for again for 30 days; [state.dead] maps its key to the day.
+export const DEAD_MS = 30 * 24 * 3600 * 1000;
 
 /**
- * @returns {Promise<{ uploaded: { f: number, t: number }, bytes: { f: number, t: number }, kept: number, skipped: number, failed: number, totalBytes: number, stopped: 'done' | 'time' | 'cap' }>}
+ * @returns {Promise<{ uploaded: { f: number, t: number }, bytes: { f: number, t: number }, kept: number, skipped: number, dead: number, failed: number, totalBytes: number, stopped: 'done' | 'time' | 'cap' }>}
  */
 export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs, capBytes, metronGapMs = 500, openLibraryGapMs = 1000, hardcoverAtOnce = 6 }) {
   const started = Date.now();
@@ -23,8 +26,10 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
   let total = listed.reduce((sum, object) => sum + object.size, 0);
   const saved = await r2.get(STATE_KEY);
   const state = saved ? JSON.parse(Buffer.from(saved).toString('utf8')) : {};
+  // Refusals older than 30 days are tried again.
+  state.dead = Object.fromEntries(Object.entries(state.dead ?? {}).filter(([, at]) => now - at < DEAD_MS));
   const deletes = new QueueDeletes(api);
-  const report = { uploaded: { f: 0, t: 0 }, bytes: { f: 0, t: 0 }, kept: 0, skipped: 0, failed: 0, totalBytes: total, stopped: 'done' };
+  const report = { uploaded: { f: 0, t: 0 }, bytes: { f: 0, t: 0 }, kept: 0, skipped: 0, dead: 0, failed: 0, totalBytes: total, stopped: 'done' };
 
   const pools = {
     hardcover: { open: 0, max: hardcoverAtOnce, gap: 0, last: -Infinity },
@@ -48,6 +53,7 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
       const source = await fetchImage(entry.url);
       ({ body, type, kept: entry.kept } = await compress(source, size));
     } catch (error) {
+      if (error?.status === 403) state.dead[entry.key] = now;
       report.failed++;
       console.error(JSON.stringify({ event: 'cover_failed', key: entry.key, error: String(error?.message ?? error) }));
       return;
@@ -71,6 +77,11 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
       if (done) break;
       if (present.has(entry.key)) {
         report.skipped++;
+        await entry.done?.();
+        continue;
+      }
+      if (state.dead[entry.key]) {
+        report.dead++;
         await entry.done?.();
         continue;
       }
@@ -127,11 +138,11 @@ export async function s3Bucket({ accountId, accessKeyId, secretAccessKey, bucket
   };
 }
 
-/** One provider image, refused past 10 MB or 20 seconds. */
+/** One provider image, refused past 30 MB or 20 seconds. A refusal keeps its HTTP status. */
 export async function fetchImage(url) {
   const response = await fetch(url, { headers: { 'User-Agent': 'TitldCovers/1.0 (+https://github.com/MalkoKai/titld-covers)' }, signal: AbortSignal.timeout(20_000) });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  if (Number(response.headers.get('content-length')) > 10 * 1024 * 1024) throw new Error('over 10 MB');
+  if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+  if (Number(response.headers.get('content-length')) > MAX_SOURCE_BYTES) throw new Error('over 30 MB');
   return Buffer.from(await response.arrayBuffer());
 }
 
@@ -158,7 +169,7 @@ async function main() {
       `| Title covers (720 px) | ${report.uploaded.f} | ${kb(report.bytes.f, report.uploaded.f)} |`,
       `| Thumbnails (300 px) | ${report.uploaded.t} | ${kb(report.bytes.t, report.uploaded.t)} |`,
       '',
-      `Kept as they were: ${report.kept} · already there: ${report.skipped} · failed: ${report.failed} · stopped: ${report.stopped}`,
+      `Kept as they were: ${report.kept} · already there: ${report.skipped} · refused lately: ${report.dead} · failed: ${report.failed} · stopped: ${report.stopped}`,
       `Bucket: ${(report.totalBytes / 1024 ** 3).toFixed(2)} GB of the 9.5 GB cap`,
       '',
     ].join('\n'));

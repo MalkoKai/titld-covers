@@ -1,4 +1,5 @@
 import sharp from 'sharp';
+import { decodeBmp, isBmp } from './bmp.mjs';
 
 // Lossy WebP, slowest encoder setting, as Titld's other image pipelines
 // (dice_roller theme packs use q82), with lower qualities chosen to keep
@@ -11,22 +12,25 @@ export const CLASSES = {
   t: { width: 300, quality: 50, ceiling: 30 * 1024 },
 };
 
-export const MAX_SOURCE_BYTES = 10 * 1024 * 1024;
+// Some comic scans are 10-25 MB; sharp handles them easily on the runner.
+export const MAX_SOURCE_BYTES = 30 * 1024 * 1024;
 
 /**
  * [source] ready to store: at most the class width (never enlarged), WebP,
  * metadata stripped, encoded once more 10 quality points lower when over
  * the class ceiling. A JPEG or WebP source already within the width and
  * smaller than the encode is kept byte for byte. Throws on input that is
- * not an image or is over 10 MB.
+ * not an image or is over 30 MB. A BMP is decoded first (sharp reads none).
  *
  * @returns {Promise<{ body: Buffer, type: string, kept: boolean }>}
  */
 export async function compress(source, size) {
-  if (source.length > MAX_SOURCE_BYTES) throw new Error('source over 10 MB');
+  if (source.length > MAX_SOURCE_BYTES) throw new Error('source over 30 MB');
   const { width, quality, ceiling } = CLASSES[size];
-  const meta = await sharp(source).metadata();
-  const encode = (q) => sharp(source).rotate().resize({ width, withoutEnlargement: true }).webp({ quality: q, effort: 6 }).toBuffer();
+  const bmp = isBmp(source) ? decodeBmp(source) : null;
+  const open = () => (bmp ? sharp(bmp.data, { raw: { width: bmp.width, height: bmp.height, channels: 4 } }) : sharp(source));
+  const meta = bmp ? { format: 'bmp', width: bmp.width } : await sharp(source).metadata();
+  const encode = (q) => open().rotate().resize({ width, withoutEnlargement: true }).webp({ quality: q, effort: 6 }).toBuffer();
   let body = await encode(quality);
   if (body.length > ceiling) body = await encode(quality - 10);
   if ((meta.format === 'jpeg' || meta.format === 'webp') && (meta.width ?? Infinity) <= width && source.length < body.length) {
