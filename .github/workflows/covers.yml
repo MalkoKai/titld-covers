@@ -8,6 +8,11 @@ on:
     # without commits; this monthly run turns the schedule back on.
     - cron: "41 4 1 * *"
   workflow_dispatch:
+    inputs:
+      full_pass:
+        description: "Walk every source again from the start (after a fix lets earlier failures through)"
+        type: boolean
+        default: false
 
 concurrency: covers
 
@@ -37,6 +42,7 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           COVERS_JOB_KEY: ${{ secrets.COVERS_JOB_KEY }}
+          FULL_PASS: ${{ inputs.full_pass || 'false' }}
 
   keepalive:
     if: github.event.schedule == '41 4 1 * *'

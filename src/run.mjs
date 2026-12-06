@@ -19,7 +19,7 @@ export const DEAD_MS = 30 * 24 * 3600 * 1000;
 /**
  * @returns {Promise<{ uploaded: { f: number, t: number }, bytes: { f: number, t: number }, kept: number, skipped: number, dead: number, failed: number, totalBytes: number, stopped: 'done' | 'time' | 'cap' }>}
  */
-export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs, capBytes, metronGapMs = 500, openLibraryGapMs = 1000, hardcoverAtOnce = 6 }) {
+export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs, capBytes, fullPass = false, metronGapMs = 500, openLibraryGapMs = 1000, hardcoverAtOnce = 6 }) {
   const started = Date.now();
   const listed = await r2.list();
   const present = new Set(listed.map((object) => object.key));
@@ -27,6 +27,9 @@ export async function runOnce({ api, r2, fetchImage, now = Date.now(), budgetMs,
   const saved = await r2.get(STATE_KEY);
   const state = saved ? JSON.parse(Buffer.from(saved).toString('utf8')) : {};
   // Refusals older than 30 days are tried again.
+  // A manual full pass walks everything again from the start (after a fix
+  // that lets earlier failures through); what is already there is skipped.
+  if (fullPass) Object.assign(state, { finished: 0, series: 0, read: 0, books: 0, issues: [0, 0] });
   state.dead = Object.fromEntries(Object.entries(state.dead ?? {}).filter(([, at]) => now - at < DEAD_MS));
   const deletes = new QueueDeletes(api);
   const report = { uploaded: { f: 0, t: 0 }, bytes: { f: 0, t: 0 }, kept: 0, skipped: 0, dead: 0, failed: 0, totalBytes: total, stopped: 'done' };
@@ -158,6 +161,7 @@ async function main() {
     fetchImage,
     budgetMs: Number(env.BUDGET_MINUTES || 50) * 60_000,
     capBytes: 9.5 * 1024 ** 3,
+    fullPass: env.FULL_PASS === 'true',
   });
   console.log(JSON.stringify({ event: 'covers_run', ...report }));
   if (env.GITHUB_STEP_SUMMARY) {

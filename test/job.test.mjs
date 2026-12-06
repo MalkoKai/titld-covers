@@ -321,3 +321,18 @@ test('a cover the provider refuses (403) is skipped for 30 days', async () => {
   const state = JSON.parse(Buffer.from(await r2.get('_state/cursors.json')).toString('utf8'));
   assert.deepEqual(Object.keys(state.dead), ['mt/t/gone.webp']);
 });
+
+test('a full pass walks every source again from the start', async () => {
+  const api = memoryApi();
+  api.db.exec(`INSERT INTO comic_series VALUES (1, '${MT}/s1.jpg')`);
+  const now = Date.parse('2026-12-06T00:00:00Z');
+  const resting = { finished: now - 3_600_000, readSeen: true, series: 1, read: 0, books: 0, issues: [0, 0], dead: {} };
+  const r2 = memoryR2();
+  await r2.put('_state/cursors.json', Buffer.from(JSON.stringify(resting)));
+  const fetched = [];
+  const fetchImage = async (url) => { fetched.push(url); return jpeg(400, 600); };
+  await runOnce(options(api, r2, fetchImage, { now }));
+  assert.deepEqual(fetched, []);
+  await runOnce(options(api, r2, fetchImage, { now, fullPass: true }));
+  assert.deepEqual(fetched, [`${MT}/s1.jpg`]);
+});
